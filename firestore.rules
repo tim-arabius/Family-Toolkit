@@ -1,0 +1,194 @@
+rules_version = '2';
+
+// Everything is denied by default. Personal data lives under /users/{uid}/...
+// and only that person can touch it. Travel adds shared areas (trips, wallet)
+// that only their listed members/viewers can open. Approved accounts are
+// listed in access/{email}; nobody else can read or write anything.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Who can use the app lives in the database, not here: access/{email} with a role of
+    // "admin" or "member". Admins add people in Settings → People; the first admin is made by
+    // the installer (OWNER_EMAIL in the functions' settings, see functions/src/access.ts).
+    function signedInEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isApproved() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/access/$(signedInEmail()));
+    }
+
+    function isAdmin() {
+      return isApproved()
+        && get(/databases/$(database)/documents/access/$(signedInEmail())).data.role == "admin";
+    }
+
+    function isOwner(uid) {
+      return isApproved() && request.auth.uid == uid;
+    }
+
+    match /users/{uid} {
+      allow read, write: if isOwner(uid);
+
+      match /{document=**} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+
+    // ---- Travel ------------------------------------------------------------
+
+    // Who's who, so approved people can add each other to trips by email.
+    // Each person can only write their own entry.
+    match /directory/{email} {
+      allow read: if isApproved();
+      allow create, update: if isApproved()
+        && email == request.auth.token.email.lower()
+        && request.resource.data.uid == request.auth.uid;
+    }
+
+    // Shared trips: only members (travellers and planners) can see or change a
+    // trip and everything in it. Followers never get access; they see a
+    // sanitised itinerary through the followTrip function instead.
+    match /trips/{tripId} {
+      function memberUids() {
+        return get(/databases/$(database)/documents/trips/$(tripId)).data.memberUids;
+      }
+
+      allow read: if isApproved() && request.auth.uid in resource.data.memberUids;
+      allow create: if isApproved()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberUids;
+      allow update: if isApproved()
+        && request.auth.uid in resource.data.memberUids
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isApproved() && resource.data.createdBy == request.auth.uid;
+
+      // Items, documents and file chunks inside the trip. ("/{collection}/{rest=**}"
+      // so it can't match the trip document itself, which has stricter rules above.)
+      match /{collection}/{rest=**} {
+        allow read, write: if isApproved() && request.auth.uid in memberUids();
+      }
+    }
+
+    // Shared shopping lists: readable and writable by the people in memberUids.
+    // Members can rename it, change settings and add people; only the creator deletes it.
+    match /lists/{listId} {
+      function listMembers() {
+        return get(/databases/$(database)/documents/lists/$(listId)).data.memberUids;
+      }
+
+      allow read: if isApproved() && request.auth.uid in resource.data.memberUids;
+      allow create: if isApproved()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberUids;
+      allow update: if isApproved()
+        && request.auth.uid in resource.data.memberUids
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isApproved() && resource.data.createdBy == request.auth.uid;
+
+      // Items, staples and history.
+      match /{collection}/{rest=**} {
+        allow read, write: if isApproved() && request.auth.uid in listMembers();
+      }
+    }
+
+    // Reusable documents (passports, visas…): visible to the people listed in
+    // viewerUids (owner + household). Only the owner can delete.
+    match /wallet/{docId} {
+      allow read: if isApproved() && request.auth.uid in resource.data.viewerUids;
+      allow create: if isApproved()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.auth.uid in request.resource.data.viewerUids;
+      allow update: if isApproved()
+        && request.auth.uid in resource.data.viewerUids
+        && request.auth.uid in request.resource.data.viewerUids
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if isApproved() && resource.data.ownerUid == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow read, write: if isApproved()
+          && request.auth.uid in get(/databases/$(database)/documents/wallet/$(docId)).data.viewerUids;
+      }
+    }
+
+    // ---- To-dos --------------------------------------------------------------
+
+    // Shared to-do lists: like shopping lists. Members read and write the list and its to-dos;
+    // members can rename it and add people; only the creator deletes it.
+    match /todoLists/{listId} {
+      function todoMembers() {
+        return get(/databases/$(database)/documents/todoLists/$(listId)).data.memberUids;
+      }
+
+      allow read: if isApproved() && request.auth.uid in resource.data.memberUids;
+      allow create: if isApproved()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberUids;
+      allow update: if isApproved()
+        && request.auth.uid in resource.data.memberUids
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isApproved() && resource.data.createdBy == request.auth.uid;
+
+      match /todos/{todoId} {
+        allow read, write: if isApproved() && request.auth.uid in todoMembers();
+      }
+    }
+
+    // ---- Meals ---------------------------------------------------------------
+
+    // The recipe library is shared with everyone approved. Anyone can add or
+    // edit a recipe (fix a typo, mark it cooked); only whoever added it deletes it.
+    match /recipes/{recipeId} {
+      allow read: if isApproved();
+      allow create: if isApproved() && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isApproved() && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isApproved() && resource.data.createdBy == request.auth.uid;
+    }
+
+    // A week's meal plan, shared with the people in memberUids (like lists).
+    match /weeks/{weekId} {
+      allow read: if isApproved() && request.auth.uid in resource.data.memberUids;
+      allow create: if isApproved()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberUids;
+      allow update: if isApproved()
+        && request.auth.uid in resource.data.memberUids
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isApproved() && resource.data.createdBy == request.auth.uid;
+    }
+
+    // Which AI Meals uses. Readable so the app can show it; the keys are in
+    // config/integrations, which can't be read.
+    match /config/meals {
+      allow read: if isApproved();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Who can sign in. Everyone approved can see their own entry (to know if they're an admin);
+    // admins see and change everyone's.
+    match /access/{email} {
+      allow read: if isApproved() && (email == signedInEmail() || isAdmin());
+      allow create, update: if isAdmin()
+        && request.resource.data.role in ["admin", "member"]
+        && email == email.lower();
+      // Not your own entry, so an admin can't lock themselves out by accident.
+      allow delete: if isAdmin() && email != signedInEmail();
+    }
+
+    // Install-wide settings everyone can read (app name, time zone…); only admins change them.
+    match /config/app {
+      allow read: if isApproved();
+      allow create, update: if isAdmin();
+    }
+
+    // Server-only settings (e.g. the flight lookup API key): admins can set
+    // them, nobody can read them back. Cloud Functions read them.
+    match /config/integrations {
+      allow create, update: if isAdmin();
+      allow read, delete: if false;
+    }
+  }
+}

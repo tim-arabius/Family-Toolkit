@@ -1,0 +1,19 @@
+node_modules/
+dist/
+dev-dist/
+functions/lib/
+shared/dist/
+.firebase/
+.emulator-data/
+*.log
+.env
+.env.*
+!.env.example
+# Public Firebase web config (not secrets)
+!web/.env.production
+!web/.env.development
+service-account*.json
+.DS_Store
+
+# Written by ./install
+.firebaserc
